@@ -37,16 +37,25 @@ header button{font-size:20px;padding:4px}
 .ic{font-size:21px;width:36px;height:40px;display:grid;place-items:center;flex:none}
 #send{background:var(--acc);color:#fff;border-radius:50%;width:42px;height:42px;flex:none}
 #preview{position:fixed;inset:0 0 70px;width:100%;height:calc(100% - 70px);background:#000;object-fit:contain}
+#list{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px}
+#friends{display:flex;flex-direction:column;gap:8px}
+#friends button{display:block;width:100%;text-align:left;background:var(--card);padding:15px;border-radius:14px}
+#wipeall{background:#c0392b;color:#fff;padding:13px;border-radius:14px}
+header b{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #viewer{position:fixed;inset:0;background:#000e;display:grid;place-items:center}
 #viewer img{max-width:100%;max-height:100dvh}
 </style>
 
-<header><b>🌿 P2P Chat</b><button id="rename" title="Your name">✏️</button><button id="theme" title="Theme">🌓</button><button id="out" title="Log out" hidden>🚪</button></header>
+<header><button id="back" title="Friends" hidden>⬅️</button><b id="title">🌿 P2P Chat</b><button id="wipe" title="Erase this chat" hidden>🧹</button><button id="rename" title="Your name">✏️</button><button id="theme" title="Theme">🌓</button><button id="out" title="Log out" hidden>🚪</button></header>
 <form id="login">
   <input id="em" type="email" placeholder="Email" required>
   <input id="pw" type="password" placeholder="Password" required>
   <button class="primary">Log in</button>
 </form>
+<div id="list" hidden>
+  <div id="friends"></div>
+  <button id="wipeall">🗑 Erase ALL chats</button>
+</div>
 <div id="chat" hidden>
   <div id="log"></div>
   <div id="emo"></div>
@@ -98,7 +107,7 @@ async function loadConfig(){
   return cfg;
 }
 
-let auth, db, replyTo = null, listening = false;
+let auth, db, replyTo = null, started = false, isAdmin = false, room = null, stops = [];
 try{
   const app = initializeApp(await loadConfig());
   auth = getAuth(app);
@@ -112,15 +121,76 @@ $('login').onsubmit = e => {
 };
 $('out').onclick = () => signOut(auth).then(() => location.reload());
 
-onAuthStateChanged(auth, user => {
+onAuthStateChanged(auth, async user => {
   $('login').hidden = !!user;
-  $('chat').hidden = $('out').hidden = !user;
-  if(!user || listening) return;
-  listening = true;
-  const q = query(ref(db, 'messages'), limitToLast(50));
-  onChildAdded(q, show, () => status('No permission. Check the database rules.'));
-  onChildRemoved(q, s => $('m' + s.key)?.remove());
+  $('out').hidden = !user;
+  if(!user || started) return;
+  started = true;
+  try{
+    await get(ref(db, 'users'));   // only the admin is allowed to read this
+    isAdmin = true;
+  }catch(e){ isAdmin = false; }
+  if(isAdmin) return showList();
+  set(ref(db, 'users/' + user.uid), user.email)
+    .catch(() => status('No permission. Check the database rules.'));
+  openRoom(user.uid, '🌿 P2P Chat');
 });
+
+function leaveRoom(){
+  if(rec) $('cancel').click();
+  stops.forEach(f => f());
+  stops = [];
+  room = replyTo = null;
+  lastDay = '';
+  $('log').textContent = '';
+  $('replybar').hidden = true;
+  status('');
+}
+
+function openRoom(id, title){
+  leaveRoom();
+  room = 'rooms/' + id;
+  $('title').textContent = title;
+  $('list').hidden = true;
+  $('chat').hidden = false;
+  $('back').hidden = $('wipe').hidden = !isAdmin;
+  const path = room;
+  const q = query(ref(db, path + '/messages'), limitToLast(50));
+  stops = [
+    onChildAdded(q, s => show(s, path), () => status('No permission. Check the database rules.')),
+    onChildRemoved(q, s => $('m' + s.key)?.remove())
+  ];
+}
+
+async function showList(){
+  leaveRoom();
+  $('title').textContent = 'My friends';
+  $('chat').hidden = $('back').hidden = $('wipe').hidden = true;
+  $('list').hidden = false;
+  try{
+    const users = (await get(ref(db, 'users'))).val() || {};
+    $('friends').textContent = '';
+    for(const [id, email] of Object.entries(users))
+      el($('friends'), 'button', '', '💬 ' + email).onclick = () => openRoom(id, email);
+    if(!Object.keys(users).length)
+      el($('friends'), 'div', '', 'No friends yet. Each friend appears after logging in once.');
+  }catch(e){ status('Could not load friends'); }
+}
+$('back').onclick = showList;
+
+$('wipe').onclick = async () => {
+  if(!confirm('Erase the whole chat with ' + $('title').textContent + '?')) return;
+  try{ await remove(ref(db, room)); status('Chat erased'); }
+  catch(e){ status('Could not erase'); }
+};
+$('wipeall').onclick = async () => {
+  if(!confirm('Erase ALL chat history with everyone? This cannot be undone.')) return;
+  try{
+    // 'messages', 'media' and 'last' hold the old shared chat
+    for(const p of ['rooms', 'messages', 'media', 'last']) await remove(ref(db, p));
+    status('All history erased');
+  }catch(e){ status('Could not erase'); }
+};
 
 function el(box, tag, cls, text){
   const e = document.createElement(tag);
@@ -131,7 +201,7 @@ function el(box, tag, cls, text){
 }
 
 let lastDay = '';
-function show(snap){
+function show(snap, path){
   const m = snap.val(), mine = m.uid === auth.currentUser.uid;
   const when = new Date(m.time || Date.now());
   if(when.toDateString() !== lastDay){
@@ -147,26 +217,26 @@ function show(snap){
     $('replybar').hidden = false;
     $('tx').focus();
   };
-  if(mine) el(who, 'button', '', '🗑').onclick = async () => {
-    if(!confirm('Delete for both of you?')) return;
+  if(mine || isAdmin) el(who, 'button', '', '🗑').onclick = async () => {
+    if(!confirm('Delete this message for everyone?')) return;
     try{
-      if(m.media) await remove(ref(db, 'media/' + m.media));
-      await remove(ref(db, 'messages/' + snap.key));
+      if(m.media) await remove(ref(db, path + '/media/' + m.media));
+      await remove(ref(db, path + '/messages/' + snap.key));
     }catch(e){ status('Could not delete'); }
   };
   if(m.reply) el(d, 'div', 'quote', m.reply.name + ': ' + m.reply.text);
   if(m.text) el(d, 'div', '', m.text);
-  if(m.type === 'image') loadMedia(d, m);
+  if(m.type === 'image') loadMedia(d, m, false, path);
   if(m.type === 'video' || m.type === 'audio'){
     const b = el(d, 'button', 'play', m.type === 'video' ? '▶ Video' : '▶ Voice message');
-    b.onclick = () => { b.remove(); loadMedia(d, m, true); };
+    b.onclick = () => { b.remove(); loadMedia(d, m, true, path); };
   }
   bottom();
 }
 
-async function loadMedia(box, m, play){
+async function loadMedia(box, m, play, path){
   try{
-    const data = (await get(ref(db, 'media/' + m.media))).val();
+    const data = (await get(ref(db, path + '/media/' + m.media))).val().data;
     const blob = await (await fetch(data)).blob();
     const e = el(box, m.type === 'image' ? 'img' : m.type);
     e.src = URL.createObjectURL(blob);
@@ -182,20 +252,23 @@ async function loadMedia(box, m, play){
 }
 
 // ---- sending ----
-async function post(data){
+function target(){
+  const t = {path: room, reply: replyTo};
+  replyTo = null;
+  $('replybar').hidden = true;
+  return t;
+}
+async function post(data, to){
   data.name = localStorage.getItem('name') || auth.currentUser.email.split('@')[0];
   data.uid = auth.currentUser.uid;
   data.time = serverTimestamp();
-  if(replyTo) data.reply = replyTo;
-  replyTo = null;
-  $('replybar').hidden = true;
-  await set(push(ref(db, 'messages')), data);
-  set(ref(db, 'last'), serverTimestamp()).catch(() => {});
+  if(to.reply) data.reply = to.reply;
+  await set(push(ref(db, to.path + '/messages')), data);
 }
 $('noreply').onclick = () => { replyTo = null; $('replybar').hidden = true; };
 
 function sendText(text){
-  post({text}).then(() => status('')).catch(() => status('Not sent'));
+  post({text}, target()).then(() => status('')).catch(() => status('Not sent'));
 }
 $('bar').onsubmit = e => {
   e.preventDefault();
@@ -209,10 +282,10 @@ for(const x of ['👍','❤️','😂','😮','😢','🙏']){
   b.onclick = () => sendText(x);
 }
 
-async function sendMedia(type, data){
-  const item = push(ref(db, 'media'));
-  await set(item, data);
-  await post({type, media: item.key});
+async function sendMedia(type, data, to){
+  const item = push(ref(db, to.path + '/media'));
+  await set(item, {uid: auth.currentUser.uid, data});
+  await post({type, media: item.key}, to);
 }
 const read = blob => new Promise((ok, no) => {
   const r = new FileReader();
@@ -235,9 +308,10 @@ $('pic').onchange = async () => {
   if(!file) return;
   const type = file.type.startsWith('video/') ? 'video' : 'image';
   if(type === 'video' && file.size > MAX) return status('Video over 5 MB. Use 🎥 instead.');
+  const to = target();
   status('Sending...');
   try{
-    await sendMedia(type, type === 'video' ? await read(file) : await shrink(file));
+    await sendMedia(type, type === 'video' ? await read(file) : await shrink(file), to);
     status('');
   }catch(e){ status('Not sent'); }
 };
@@ -247,6 +321,7 @@ let rec = null, starting = false;
 async function record(type){
   if(rec || starting) return;
   starting = true;
+  const to = target();
   let stream;
   try{
     const video = type === 'video';
@@ -274,11 +349,12 @@ async function record(type){
       const blob = new Blob(chunks, {type: (r.mimeType || mime).split(';')[0]});
       if(blob.size > MAX) return status('Recording too large');
       status('Sending...');
-      try{ await sendMedia(type, await read(blob)); status(''); }
+      try{ await sendMedia(type, await read(blob), to); status(''); }
       catch(e){ status('Not sent'); }
     };
     $('stop').onclick = () => r.stop();
     $('cancel').onclick = () => { keep = false; r.stop(); };
+    if(to.path !== room) return stream.getTracks().forEach(t => t.stop(), starting = false);
     r.start();
     rec = r;
     tick();
